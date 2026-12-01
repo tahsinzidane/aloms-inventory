@@ -1,0 +1,1 @@
+# aloms-inventory
