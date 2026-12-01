@@ -1,0 +1,775 @@
+================================================================================
+ORDER MANAGER  -  PROJECT CONTEXT
+Last updated: 2026-11-29
+================================================================================
+
+This document is the single source of truth for what this project is, how it is
+put together, how data flows through it, and which rules must be respected when
+changing it. Read it before touching code.
+
+
+================================================================================
+1. WHAT THE APP IS
+================================================================================
+
+A small, offline-first order + inventory manager for a single shop owner
+("Alom's inventory" is the folder name; the app itself is called
+"Order Manager"). It runs on Android / iOS (and on web via a static export).
+
+The owner does three things in the app:
+
+  1. Catalog      - keep a list of products with price, unit, optional stock
+                    quantity, and an optional photo.
+  2. Orders       - record an order placed by a shop: which products, how many,
+                    at what price. Saving an order deducts stock.
+  3. Home         - see the total value of everything currently on order, a
+                    merged summary of products across all active orders, and the
+                    list of active orders.
+
+Everything is stored locally in SQLite on the device. There is no backend, no
+login, no account, no cloud sync. The app must work with no network at all.
+
+Currency is Bangladeshi Taka (BDT), displayed with the taka sign, e.g.
+"৳1,250" (see src/utils/currency.ts). All UI copy is English.
+
+Key domain ideas
+----------------
+* A product is sold by the goz - the only unit in the app. Cloth is measured in
+  goz, so price is always "taka per goz". There is no per-piece conversion.
+* Stock is optional. quantity = NULL means "not tracked", and such products are
+  never blocked, never shown as low/out of stock.
+* Orders keep their own copy of product title / unit / price. Editing or
+  deleting a catalog product must never rewrite order history.
+
+
+================================================================================
+2. TECH STACK
+================================================================================
+
+Framework            Expo (SDK 58), React Native 0.88, React 19.3
+Language             TypeScript, strict mode
+Routing              Expo Router (file-based, typed routes enabled)
+Local database       expo-sqlite (~58.0.18), async API
+Images               expo-image-picker + expo-file-system (no upload)
+Navigation/runtime   react-native-screens, react-native-safe-area-context
+Web                  react-native-web, static output, expo-sqlite WASM build
+Lint / types         eslint 9 + eslint-config-expo, typescript ~6.0
+Build & ship         EAS Build (preview = APK, production = AAB)
+
+App identity
+------------
+name             Order Manager
+slug             order-management
+scheme           order-manager
+android package  com.tahsinzidane.ordermanager
+EAS owner        thisusernameisnttaken
+EAS projectId    53cdeabc-13d1-41fb-b600-eddb2e60c62a
+
+Important: ios/ and android/ folders do NOT exist and must never be created or
+edited by hand. Native behaviour is configured in app.json and config plugins
+(Continuous Native Generation). If a library with native code is added, the app
+needs a development build, not Expo Go.
+
+
+================================================================================
+3. DIRECTORY LAYOUT
+================================================================================
+
+  app.json               Expo config: plugins, permissions, android package,
+                         typed routes, EAS project id.
+  eas.json               EAS build profiles (preview APK, production AAB).
+  babel.config.js        babel-preset-expo only.
+  metro.config.js        wasm asset support + COEP/COOP headers for expo-sqlite
+                         on web.
+  tsconfig.json          strict, path alias "@/*" -> "./src/*".
+  eslint.config.js       eslint-config-expo flat config.
+  AGENTS.md              Instructions for AI agents working in this repo.
+  dist/                  Local static web export output (git-ignored).
+  assets/                App icons, splash icon, favicon.
+
+  src/
+    app/                 ROUTES ONLY (every file is a screen or a navigator)
+
+      _layout.tsx        Root layout: SQLiteProvider + Stack + StatusBar.
+      (tabs)/
+        _layout.tsx      Bottom tab navigator: Home, Catalog, Orders.
+        index.tsx        Home / dashboard.
+        catalog.tsx      Product list + search + add + edit/delete menu.
+        orders.tsx       Order list with Active / Previous tabs + search.
+      product/
+        new.tsx          Create product form.
+        [id].tsx         Edit product form (same fields, prefilled).
+      order/
+        new.tsx          Create order (loads catalog, uses OrderForm).
+        [id]/
+          index.tsx      Order details: items, total, edit/archive/delete.
+          edit.tsx       Edit order (loads catalog + order, uses OrderForm).
+
+    components/          Reusable presentation + form pieces (no route logic)
+      Button.tsx             primary / secondary / danger button.
+      Card.tsx               white rounded card container.
+      ConfirmDialog.ts       confirmDestructive() wrapper over Alert.
+      EmptyState.tsx         title + message + optional action button.
+      OrderCard.tsx          order summary row (shop, location, count, total).
+      OrderForm.tsx          THE order editor (shop fields, item list, stock
+                             guards, totals, picker + qty modals, save).
+      OrderItemRow.tsx       one order line; read-only or editable stepper.
+      ProductCard.tsx        catalog row: image, price, derived piece price,
+                             stock / low stock / out of stock, "..." menu.
+      ProductImagePicker.tsx gallery pick + copy into app storage.
+      ProductPickerModal.tsx full-screen product search/select for an order.
+      QtyModal.tsx           quantity stepper sheet when adding a product.
+      SearchBar.tsx          single-line search input.
+      TextField.tsx          labeled text input with optional error.
+      UnitPicker.tsx         piece / dozen / box segmented control.
+
+    db/                  ALL SQL lives here. Screens never write raw SQL.
+      database.ts      DATABASE_NAME, schema, migration/reconcile logic.
+      products.ts      list / get / create / update / delete product.
+      orders.ts        list / get / create / update / delete / archive order,
+                       stock deduction + restoration, active totals.
+
+    types/index.ts       Domain types, UNITS table, type guards.
+    theme.ts             colors, radius, spacing, typography, layout tokens.
+    utils/
+      currency.ts        formatTaka, formatNumber.
+      dates.ts           formatDate, greeting.
+      ids.ts             newId (crypto.randomUUID with fallback), nowIso.
+      price.ts           getPiecePrice, calcItemTotal, calcOrderTotal,
+                         aggregateItems.
+      stock.ts           LOW_STOCK_THRESHOLD, isLowStock, isOutOfStock.
+      validation.ts      validateProduct, validateOrderShop.
+
+Layering rule
+-------------
+  app/ (screens)  ->  db/ (queries)  +  utils/ (pure logic)  +  components/
+  components/     ->  utils/, types/, theme/     (never db/, never router)
+  db/             ->  types/, utils/             (never React, never screens)
+  utils/          ->  types/                     (pure functions only)
+
+Anything that is not a route must live outside src/app/. Screens are thin: load
+data with useFocusEffect, keep local state, render components, call db functions.
+
+
+================================================================================
+4. DATA MODEL
+================================================================================
+
+Database file: order-manager.db (expo-sqlite default directory, WAL mode,
+PRAGMA foreign_keys = ON).
+
+4.1 products
+------------
+  id          TEXT PRIMARY KEY NOT NULL        UUID
+  title       TEXT NOT NULL                    product name, e.g. "N124"
+  price       REAL NOT NULL CHECK (price >= 0) price PER GOZ
+  unit        TEXT NOT NULL CHECK (unit IN ('goz'))
+  quantity    REAL NULL CHECK (quantity IS NULL OR quantity >= 0)
+                                               NULL = stock not tracked
+  category    TEXT NULL                        reserved, not used by UI yet
+  imageUri    TEXT NULL                        local file URI or data URI
+  createdAt   TEXT NOT NULL                    ISO 8601
+  updatedAt   TEXT NOT NULL                    ISO 8601
+
+4.2 orders
+----------
+  id          TEXT PRIMARY KEY NOT NULL
+  shopName    TEXT NOT NULL
+  location    TEXT NOT NULL
+  phone       TEXT NULL
+  status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','previous'))
+  memo        TEXT NULL                        reserved, not used by UI yet
+  syncStatus  TEXT NOT NULL DEFAULT 'pending'
+              CHECK (syncStatus IN ('pending','synced','failed'))   reserved
+  syncedAt    TEXT NULL                        reserved
+  createdAt   TEXT NOT NULL
+  updatedAt   TEXT NOT NULL
+
+4.3 order_items
+---------------
+  id            TEXT PRIMARY KEY NOT NULL
+  orderId       TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE
+  productId     TEXT NULL REFERENCES products(id) ON DELETE SET NULL
+  productTitle  TEXT NOT NULL      snapshot of the name at order time
+  quantity      REAL NOT NULL CHECK (quantity > 0)
+  unit          TEXT NOT NULL CHECK (unit IN ('goz'))
+  price         REAL NOT NULL CHECK (price >= 0)   snapshot unit price
+  catalogUnit   TEXT NULL          original catalog unit (reserved/backfill)
+  catalogPrice  REAL NULL          original catalog price (backfilled)
+  createdAt     TEXT NOT NULL
+
+4.4 Indexes
+-----------
+  idx_items_order     order_items(orderId)
+  idx_orders_status   orders(status)
+  idx_products_title  products(title)
+  idx_orders_sync     orders(syncStatus)
+
+4.5 Relationships
+-----------------
+  orders 1 ---- n order_items        ON DELETE CASCADE
+  products 1 ---- n order_items      ON DELETE SET NULL
+
+Deleting an order removes its items. Deleting a product leaves its order items
+in place with productId = NULL, so history survives. That is the whole reason
+the snapshot columns exist.
+
+4.6 Reserved columns
+--------------------
+category, memo, syncStatus, syncedAt, catalogUnit, catalogPrice are forward-
+looking. Nothing in the UI writes or reads category/memo/sync* today; they are
+kept so a future sync/backend or category feature needs no destructive
+migration. Do not remove them without a migration plan.
+
+
+================================================================================
+5. BUSINESS RULES (the parts that must not regress)
+================================================================================
+
+5.1 Stock
+---------
+* quantity IS NULL  -> untracked. Never validated, never deducted, never
+  flagged low/out. All stock logic skips these rows.
+* quantity >= 0    -> tracked. Saving an order subtracts, editing/deleting an
+  order adds back.
+* LOW_STOCK_THRESHOLD = 5. quantity <= 5 -> "low", quantity <= 0 -> "out".
+* Deduction and restoration work per product, not per line: multiple lines of
+  the same product in one order are summed first (qtyByProduct).
+* Deduction validates before writing. If requested > available it throws
+  "Only N <unit> of <title> left in stock." The throw happens inside the
+  transaction, so nothing is half-saved and OrderForm shows the message.
+* Stock is only touched for tracked products, and always with
+  "WHERE id = ? AND quantity IS NOT NULL" so an untracked product can never be
+  turned into a tracked one by arithmetic.
+
+5.2 Order editing and stock
+---------------------------
+updateOrder is deliberately ordered:
+  1. read the old items,
+  2. update the order header,
+  3. restore the OLD quantities to stock,
+  4. delete the old items,
+  5. insert the new items,
+  6. deduct the NEW quantities.
+Restoring before deducting means an order is never blocked by the stock it has
+already consumed. The UI mirrors this: OrderForm computes
+totalAvailable = current stock + what this order already took, and
+available = totalAvailable - what the draft currently uses. So the picker and
+the stepper both refuse to exceed real availability without double-counting.
+
+5.3 Prices and totals
+---------------------
+* product.price is always the price for ONE goz.
+* There is no derived per-piece or per-dozen price anywhere in the UI.
+* Order total = sum(quantity * price) over items (calcOrderTotal).
+* Home summary groups active-order items by title + unit + unit price. Grouping
+  on price too means a later catalog price change creates a separate summary
+  row instead of silently rewriting history.
+* Money is formatted only through formatTaka (rounds to 2 decimals, adds "Tk"
+  prefix, thousands separators). Never inline formatting in screens.
+
+5.4 Status: active vs previous
+------------------------------
+* New orders are 'active'.
+* "Archive Order" sets status = 'previous'. It does NOT touch stock: the goods
+  have already left the shop, so the deduction stays. Archived orders simply
+  stop counting toward active totals/summary.
+* "Delete" is destructive: it restores stock and removes the order and items.
+* Active tab / Previous tab in the Orders screen is a status filter.
+* Orders are ordered by updatedAt DESC; order items by createdAt ASC.
+
+5.5 Snapshot immutability
+-------------------------
+order_items.productTitle / unit / price are written at save time and never
+updated afterwards. No code path may "refresh" them from products. This keeps
+past orders accurate even if a product is renamed, re-priced or deleted.
+
+5.6 Validation
+--------------
+* validateProduct: title required; price required, finite, >= 0; unit must be
+  'goz' (isProductUnit); quantity optional, if present finite and >= 0.
+  Empty quantity string means untracked (null).
+* validateOrderShop: shopName and location required (trimmed).
+* OrderForm additionally requires at least one item and quantity >= 1 on every
+  line, and re-checks aggregate availability per product before submitting.
+  Quantities may be fractional (REAL column); both the steppers and the direct
+  numeric inputs enforce the same lower bound (1) and the same stock ceiling.
+* All strings that go to the database are trimmed; empty phone becomes NULL.
+
+5.7 Search
+----------
+* Products: case-insensitive "contains" on title, sorted by title NOCASE.
+* Orders: case-insensitive "contains" on shopName OR location, within the
+  selected status tab.
+
+
+================================================================================
+6. RUNTIME / WORKING PROCESS
+================================================================================
+
+6.1 App start (cold launch or full reload)
+------------------------------------------
+  1. expo-router mounts src/app/_layout.tsx.
+  2. useFonts loads the Remix Icon font (node_modules/remixicon); the tree
+     renders once it is ready (and also renders on font error, so a missing
+     font can never hang startup).
+  3. <SQLiteProvider databaseName="order-manager.db" onInit={migrateDb}>
+     opens the database and runs migrateDb BEFORE rendering children.
+  4. migrateDb:
+       - PRAGMA journal_mode = WAL
+       - read sqlite_master DDL for products/order_items; if either still has
+         the legacy CHECK, turn foreign_keys OFF for the rebuild
+       - inside one withTransactionAsync:
+           a. CREATE TABLE IF NOT EXISTS for products / orders / order_items
+              (full current schema, so fresh installs get everything at once)
+           b. for each table, read PRAGMA table_info and ALTER TABLE ADD COLUMN
+              only for columns that are actually missing
+           c. if a legacy unit CHECK was found: rebuild both unit tables (see
+              section 7.5) and rewrite unit/catalogUnit to 'goz'
+           d. CREATE INDEX IF NOT EXISTS for all indexes
+           e. backfill order_items.catalogUnit / catalogPrice from unit / price
+              where NULL
+           f. PRAGMA user_version = 4 (record only, see section 7)
+       - finally: PRAGMA foreign_keys = ON (always restored)
+  5. If migrateDb throws, SQLiteProvider surfaces an error screen instead of the
+     app. That is why the migration is idempotent: a crash mid-migration must
+     never brick the next launch.
+  6. StatusBar (dark) + Stack renders; initial route is the (tabs) group.
+  7. Each screen then uses useSQLiteContext() to get the same db handle.
+
+6.2 Navigation map
+------------------
+  (tabs)/index      Home            -> /order/new, /order/:id
+  (tabs)/catalog    Catalog         -> /product/new, /product/:id
+  (tabs)/orders     Orders          -> /order/new, /order/:id
+  /product/new      Add Product     (Stack, title "Add Product")
+  /product/:id      Edit Product    (Stack, title "Edit Product")
+  /order/new        New Order       (Stack, title "New Order")
+  /order/:id        Order Details   (Stack, title "Order Details")
+  /order/:id/edit   Edit Order      (Stack, title "Edit Order")
+
+Typed routes are enabled (app.json experiments.typedRoutes). Dynamic pushes are
+written as router.push(`/product/${id}` as never) because the generated route
+types cannot narrow a template string. Keep that pattern instead of casting the
+router itself.
+
+6.3 Refresh pattern (important)
+-------------------------------
+There is no global store and no cache invalidation layer. Every list/detail
+screen loads its data in useFocusEffect(useCallback(load, deps)). Returning to a
+tab or coming back after a save therefore always shows fresh data. Do not
+replace this with useEffect: the screen stays mounted when you navigate away,
+so useEffect would show stale rows after an edit.
+
+6.4 Screen-by-screen flow
+-------------------------
+HOME (tabs/index.tsx)
+  On focus, three queries run in parallel:
+    getActiveTotal(db)   -> SUM(quantity*price) of active order items
+    getActiveItems(db)   -> all items of active orders
+    listOrders(db,'active')
+  Renders: greeting, "Active Order Value" hero, Order Summary (aggregateItems
+  of active items, with a Total row), Active Orders list, "+ Place Order" CTA.
+  Pull-to-refresh re-runs load().
+
+CATALOG (tabs/catalog.tsx)
+  On focus: listProducts(db, search). Search re-runs the query.
+  Row tap -> /product/:id. "..." -> iOS ActionSheet / Android Alert with
+  Edit and Delete. Delete asks for confirmation, then deleteProduct + reload.
+  Empty state offers "+ Add Product".
+
+PRODUCT FORM (product/new.tsx, product/[id].tsx)
+  Fields: image, title, price, unit (defaults to 'dozen' on create, 'piece'
+  fallback on edit), optional quantity. Save -> validateProduct -> createProduct
+  or updateProduct -> router.back(). Edit screen loads the product first and
+  router.back()s if it no longer exists.
+
+ORDERS (tabs/orders.tsx)
+  Active / Previous segmented control + search box. On focus / tab change:
+  listOrders(db, status, search). Row tap -> /order/:id. Previous rows show the
+  updated date.
+
+NEW ORDER (order/new.tsx)
+  Loads the whole catalog once, then renders OrderForm with no initial values.
+  On submit: createOrder(db, data) -> router.replace(`/order/${id}`) so Back
+  from the detail screen does not return to a stale form.
+
+ORDER FORM (components/OrderForm.tsx)  - shared by new and edit
+  State: shopName, location, phone, items (DraftItem[] with a local `key`),
+  pickerOpen, pending product, error, saving.
+  "+ Add Product" -> ProductPickerModal (search, shows remaining availability,
+  disables sold-out rows) -> QtyModal (stepper capped at availability) -> item
+  appended with the product's current price/unit.
+  Row steppers adjust quantity (min 1, cannot exceed availability), Remove
+  deletes the line. Totals recompute from the draft.
+  Save: validateOrderShop -> non-empty items -> quantity > 0 -> per-product
+  aggregate availability -> onSubmit. Errors thrown by the db layer (e.g. stock
+  changed in the meantime) are caught and shown inline.
+
+EDIT ORDER (order/[id]/edit.tsx)
+  Loads catalog + order in parallel, maps items to OrderItemInput, passes them
+  as initialItems. Submit -> updateOrder -> router.back().
+
+ORDER DETAILS (order/[id]/index.tsx)
+  On focus: getOrder. Shows shop block (name, location, phone, date, Archived
+  badge), item rows, total, product count + quantity summary, then actions:
+  Edit (secondary), Archive (only while active), Delete (danger + confirm,
+  restores stock).
+
+6.5 Save/delete flows in the db layer
+-------------------------------------
+createOrder      transaction { insert order; insert items; deductStock }
+updateOrder      transaction { read old items; update order; restoreStock(old);
+                 delete items; insert items; deductStock(new) }
+deleteOrder      transaction { read items; restoreStock; delete items; delete order }
+archiveOrder     single UPDATE status='previous', updatedAt=now
+                 (no stock change, no item change)
+createProduct    insert, category always NULL for now
+updateProduct    UPDATE title, price, unit, quantity, imageUri, updatedAt
+deleteProduct    DELETE product (order history untouched)
+
+
+================================================================================
+7. SCHEMA EVOLUTION  -  HOW AND WHY IT IS DONE THIS WAY
+================================================================================
+
+7.1 What happened (keep this history, it explains the current design)
+---------------------------------------------------------------------
+Two startup crashes were hit during development:
+
+  (a) "duplicate column name: imageUri"
+      The v3 migration ran ALTER TABLE products ADD COLUMN imageUri, but the
+      PRAGMA user_version bump at the end never happened (app reloaded while
+      onInit was still running). On the next launch user_version was still 2,
+      so the ALTER ran again and SQLite refused.
+
+  (b) "table products has no column named category"
+      After that was patched, the stored user_version was 3 while the real
+      schema was missing `category`. So user_version was AHEAD of reality and
+      every insert touching category failed.
+
+Lesson: user_version can be wrong in both directions, because DDL and the
+version bump were separate statements and edits were made to an already-applied
+migration step. Version numbers are not trustworthy enough to gate DDL on.
+
+7.2 The current rule set
+------------------------
+* The schema is RECONCILED, not replayed. On every start, database.ts compares
+  PRAGMA table_info against EXPECTED_COLUMNS and adds only missing columns.
+  Running it twice is a no-op; running it on a half-migrated database repairs it.
+* CREATE TABLE IF NOT EXISTS always contains the FULL current schema, so fresh
+  installs never depend on ALTER steps at all. (Products and order_items are
+  built through productsTableSql(name) / orderItemsTableSql(name) so the same
+  definition can be reused when rebuilding a table; see 7.5.)
+* All of it runs inside one withTransactionAsync, so a partial failure rolls
+  back instead of leaving the DB half-changed.
+* user_version is still written (currently 4) as a record, but it is NOT used to
+  decide what to do.
+* Never edit a migration step that has already run on a device. Add to
+  EXPECTED_COLUMNS and to productsTableSql / ordersTableSql / orderItemsTableSql
+  instead.
+* A CHECK constraint cannot be changed with ALTER TABLE. The one-time move from
+  piece/dozen/box to goz therefore rebuilds both unit tables (7.5). Any future
+  CHECK change needs the same table-rebuild pattern.
+
+7.3 How to add a column (checklist)
+-----------------------------------
+  1. Add the column to that table's definition inside productsTableSql /
+     ordersTableSql / orderItemsTableSql (which feed CREATE_TABLES_SQL).
+  2. Add a { name, definition } entry to EXPECTED_COLUMNS[table].
+     For NOT NULL columns always give a DEFAULT, or existing rows cannot be
+     migrated.
+  3. If existing rows need values, add an idempotent backfill
+     (UPDATE ... WHERE col IS NULL) next to the existing backfills.
+  4. Bump DATABASE_VERSION for bookkeeping.
+  5. Add the field to the TypeScript interface in src/types/index.ts and to the
+     row mapper (toProduct / toOrder / toOrderItem) in the matching db module.
+  6. Only then touch screens/components.
+  7. Verify: npx tsc --noEmit, npx expo lint, and launch against an existing
+     database (not just a fresh one).
+
+7.4 How to inspect / reset a device database
+--------------------------------------------
+* Inspect: press Shift+M in the Expo CLI, choose "Open expo-sqlite" (built-in
+  DevTools inspector, dev builds only). Useful queries:
+    PRAGMA user_version;
+    PRAGMA table_info(products);
+* Reset (destroys local data, dev only): Android - App info > Storage > Clear
+  storage; iOS - delete and reinstall the app. This recreates the DB and runs a
+  clean reconcile.
+* Note: there is no backup/export feature yet, so a reset means losing real
+  orders. Prefer fixing the migration over telling the owner to wipe.
+
+7.5 Rebuilding a table to change a CHECK constraint
+---------------------------------------------------
+SQLite cannot ALTER a CHECK. The unit change (piece/dozen/box -> goz) used the
+documented 12-step ALTER procedure, implemented as rebuildForGozUnit() and kept
+idempotent. If you ever need to change another CHECK, follow the same shape:
+
+  * Detect: read sqlite_master sql for the table; skip if already correct.
+    Do NOT rely on user_version for this.
+  * Foreign keys OFF before the transaction, ON again in a `finally`. The
+    `PRAGMA foreign_keys = OFF` is a no-op inside a transaction, so it must be
+    issued first. (Connection-level, restored afterwards.)
+  * Inside the same transaction:
+      1. CREATE TABLE <name>_new (...new CHECK...);
+      2. INSERT INTO <name>_new (explicit column list)
+         SELECT <transformed values> FROM <old>;
+      3. DROP TABLE <old>;          -- child tables first, then parents
+      4. ALTER TABLE <name>_new RENAME TO <name>;
+      5. recreate every index on the rebuilt table (CREATE INDEX IF NOT EXISTS);
+  * Copy with EXPLICIT column lists, never SELECT *. Reconcile missing columns
+    FIRST so old rows have everything you name.
+  * A child table's `REFERENCES parent(...)` clause keeps naming the FINAL
+    parent name; dropping/renaming the parent while FKs are off is safe.
+  * `orders` does not need rebuilding for the unit change; it has no unit column.
+  * Kill-safe: an interrupted rebuild rolls back inside the transaction and is
+    retried on next launch; run PRAGMA foreign_key_check afterwards in tests.
+  * `orders` reference children by `productId ... ON DELETE SET NULL`; verify
+    `PRAGMA foreign_key_check` is empty after the rebuild.
+
+Verified on a reconstructed legacy database (old DDL + piece/dozen/box rows +
+an archived order + a deleted-product item + a half-migrated v3 database) with a
+node:sqlite shim: rows/data preserved, units rewritten, indexes recreated,
+foreign keys intact, second run a no-op.
+
+
+================================================================================
+8. IMAGE HANDLING
+================================================================================
+
+Flow (components/ProductImagePicker.tsx):
+  launchImageLibraryAsync({ mediaTypes:['images'], allowsEditing:true,
+                            aspect:[1,1], quality:0.7, base64: web only })
+  Native: copy the picked file into FileSystem.documentDirectory as
+          product-<timestamp>.<ext> and store that URI in products.imageUri.
+  Web:    store a data URI (blob: URLs die on reload), base64 requested.
+  Failure shows an Alert("Could not add image", message).
+
+Notes / limits:
+* There is no upload and no server. The image lives in app storage; it is gone
+  if the app is uninstalled.
+* ProductCard renders the image only when imageUri is set; otherwise the row is
+  text-only.
+* Known gap: replacing or deleting a product's image leaves the old file on
+  disk (orphaned). If storage growth becomes a problem, delete the previous
+  file in updateProduct/deleteProduct paths.
+* expo-file-system is imported from 'expo-file-system/legacy' on purpose - the
+  current API surface moved; do not "modernise" this import without checking
+  the SDK 58 docs.
+
+
+================================================================================
+9. UI SYSTEM
+================================================================================
+
+src/theme.ts is the only place with raw design values:
+  colors   background #F7F7F5, card #FFFFFF, text #111111, secondary #6B6B6B,
+           border #E5E5E5, primaryButton #111111, primaryButtonText #FFFFFF,
+           danger #C0392B, dangerSoft #FDECEA, muted #F0F0EE
+  radius   sm 12, md 16, lg 20
+  spacing  xs 6, sm 10, md 16, lg 24
+  layout   inputHeight 48, buttonHeight 50, touchTarget 44
+  typography hero/title/body/bodyBold/small/tiny
+
+Rules:
+* Screens use StyleSheet.create with tokens; no magic colors.
+* Visual language: light grey background, white cards with 1px border and a
+  very soft shadow, black primary buttons, red for destructive/low stock.
+* Minimum touch target 44; steppers are 36-48px squares with hitSlop.
+* Accessibility: interactive elements set accessibilityRole="button";
+  icon-only buttons set accessibilityLabel; disabled rows set
+  accessibilityState. Images use accessibilityIgnoresInvertColors.
+* Loading: ActivityIndicator centered. Lists: FlatList with 10px separators.
+  Empty: EmptyState inside a Card, with a CTA when an action makes sense.
+* Money and quantities always go through formatTaka / formatNumber; dates
+  through formatDate (e.g. "Nov 28, 2026").
+
+Units
+-----
+* Single unit: goz. UNITS in src/types/index.ts has one entry; UnitPicker
+  renders one full-width selected chip ("Goz"); the only ProductUnit is 'goz';
+  DEFAULT_UNIT = 'goz'; product create/edit default to goz; the stored value
+  written to SQLite is 'goz'. Quantity fields say "in goz"; stock errors say
+  "Only N goz of X left in stock." There is no per-piece price anywhere.
+
+Quantity inputs
+---------------
+* Lines are changed by BOTH a - / + stepper AND a direct numeric TextInput.
+  Used in QtyModal (before adding, with max = remaining stock), OrderForm's
+  OrderItemRow lines, and editable order lines. Steppers always work and rewrite
+  the field; typing commits every valid value.
+* Rules (shared): whole field empty / non-numeric -> "Enter a quantity.";
+  value < 1 -> "Quantity must be at least 1."; value above the limit -> stock
+  message ("Only N goz left in stock." in QtyModal; "Only N goz available."
+  on a line; OrderForm re-checks aggregate availability and can still reject
+  server-side before save). Invalid input shows an inline error and does NOT
+  commit; the last valid quantity stands. Fractional goz is allowed (REAL).
+  keyboardType="decimal-pad", inputMode="decimal", selectTextOnFocus.
+* OrderItemRow keeps the raw typed string so "100" is not rewritten mid-typing,
+  commits on each valid keystroke so totals update live, resyncs when the
+  stepper or an external change updates the value, and takes `max` +
+  `onChangeQtyTo`. Read-only rows (order detail) stay read-only.
+* OrderForm exposes changeQty(key, delta) for steppers and changeQtyTo(key, qty)
+  for direct entry; row max = current qty + remaining stock; addWithQty's
+  existing availability check still guards adding. Existing stock re-check on
+  submit in db/orders.ts is untouched.
+
+Tab bar
+-------
+* Three tabs, labels/routes/styles unchanged: Home (index), Catalog (catalog),
+  Orders (orders).
+* Icons are Remix Icon (v4.9.1, Apache-2.0) rendered by the local
+  components/RemixIcon.tsx - no @expo/vector-icons / native icon package.
+  Font: node_modules/remixicon/fonts/remixicon.ttf loaded once via expo-font's
+  useFonts in src/app/_layout.tsx under family "remixicon"; rendering waits for
+  load but not for error.
+* Glyphs (codepoints from remixicon.css, hardcoded in the component):
+    Home    home-5-line    \uEE1F / home-5-fill    \uEE1E
+    Catalog archive-2-line \uF3A6 / archive-2-fill \uF3A5
+    Orders  file-list-3-line \uECEF / file-list-3-fill \uECEE
+  Inactive = line, active = fill; the `color` passed by the tab bar
+  (tabBarActiveTintColor / tabBarInactiveTintColor) is used as-is.
+* tabBarIcon receives { color, focused }; RemixIcon takes a ColorValue color.
+  Icons are decorative; accessibility hiding is set inside RemixIcon.
+
+
+================================================================================
+10. PLATFORM NOTES
+================================================================================
+
+Android
+  predictiveBackGestureEnabled: false. Build profile "preview" produces an APK
+  for internal distribution; "production" produces an AAB.
+
+iOS
+  supportsTablet: true. No native folder is committed.
+
+Web
+  Static output. expo-sqlite runs on a WASM build, which needs:
+    - metro.config.js: assetExts includes 'wasm'
+    - COEP "credentialless" + COOP "same-origin" headers (set in
+      metro.config.js for the dev server; a host must send them in production)
+  Product images are stored as data URIs on web (see section 8).
+
+Expo Go
+  All current native modules (sqlite, image-picker, file-system) are bundled in
+  Expo Go, so development works there. Adding any other library with native
+  code requires a development build (npx expo run:android / eas build
+  --profile development).
+
+
+================================================================================
+11. COMMANDS
+================================================================================
+
+  npx expo start              start the dev server (press Shift+M for dev tools)
+  npx expo start --clear      clear Metro cache (use after config changes)
+  npx tsc --noEmit            typecheck - must be clean before "done"
+  npx expo lint               lint - must be clean before "done"
+  npx expo-doctor             diagnose dependency/config problems
+  npx expo install <pkg>      ALWAYS install Expo packages this way (SDK-pinned)
+  npx expo install --fix      repair mismatched package versions
+  npx expo export --platform web   produce dist/ static web build
+  npx eas-cli@latest build --profile preview      internal APK
+  npx eas-cli@latest build --profile production   AAB for stores
+  npx eas-cli@latest update    OTA JS update (no native changes)
+
+This project uses npm (package-lock.json, no bun.lock).
+
+
+================================================================================
+12. CONVENTIONS
+================================================================================
+
+* TypeScript strict. No `any` in app code. Row interfaces in db modules use
+  loose `string` for constrained columns and narrow them with the type guards
+  in src/types/index.ts (isProductUnit, isSyncStatus) in the row mappers.
+* Import with the "@/" alias, never long relative paths.
+* Routes import from '@/db/...' and '@/components/...'; components never import
+  from '@/app/...'.
+* IDs: newId() (crypto.randomUUID, with a timestamp+random fallback).
+  Timestamps: nowIso() -> ISO 8601 strings, stored as TEXT, compared/ordered as
+  strings (safe because they are always UTC ISO).
+* Mutating operations that touch more than one row or table go through
+  db.withTransactionAsync. Never leave stock and items inconsistent.
+* Errors from the db layer are plain Error with human-readable messages; the UI
+  catches and displays them (OrderForm). Do not throw raw SQLite messages.
+* Comments explain WHY (invariants, snapshot rules, migration hazards), not
+  what the next line does.
+* No global state library, no data-fetching library, no ORM. Adding one is a
+  design decision, not a convenience - the current scale does not need it.
+* Formatting: 2 spaces, single quotes, semicolons, trailing commas in multiline
+  literals (matches the existing files).
+
+
+================================================================================
+13. KNOWN GAPS / NATURAL NEXT STEPS
+================================================================================
+
+Data & features
+  * category column exists but no UI, and updateProduct does not write it.
+    createProduct always stores NULL.
+  * memo / syncStatus / syncedAt / catalogUnit / catalogPrice are unused
+    placeholders for a future sync or richer history feature.
+  * No backup / export / import (CSV, JSON, or share sheet). For a shop owner
+    this is the highest-value missing feature - the DB is the only copy.
+  * No order "received / delivered" date, no payment tracking, no partial
+    payments, no customer records beyond name/location/phone on the order.
+  * No product category filtering or unit conversion beyond dozen -> 12.
+  * No reports: sales per period, top products, per-shop totals.
+
+Robustness
+  * No automated tests. Highest-value candidates: migrateDb idempotency,
+    updateOrder stock math, aggregateItems grouping, validateProduct.
+  * Orphaned image files on replace/delete.
+  * No error boundary; a failed query in a screen leaves the loading state on.
+  * No pagination - lists load everything (fine at shop scale, not at 100k
+    rows).
+  * Delete product does not warn if the product appears in active orders.
+
+Platform
+  * Web build requires COEP/COOP headers from the hosting provider.
+  * No app icons/splash customisation beyond the generated defaults.
+  * Version is still 1.0.0 / versionCode 1.
+
+
+================================================================================
+14. QUICK RECAP OF THE REQUEST -> CODE PATH
+================================================================================
+
+"Add a product"        catalog + Add -> product/new.tsx -> validateProduct ->
+                       createProduct -> products table -> router.back() ->
+                       catalog reloads on focus.
+
+"Place an order"       Home/Orders "+ Place Order" -> order/new.tsx ->
+                       OrderForm -> ProductPickerModal -> QtyModal ->
+                       createOrder (transaction: order + items + deductStock)
+                       -> /order/:id.
+
+"Edit an order"        /order/:id -> Edit -> order/[id]/edit.tsx -> OrderForm
+                       prefilled -> updateOrder (restore old stock, replace
+                       items, deduct new stock) -> back -> details reload.
+
+"Order delivered"      /order/:id -> Archive -> archiveOrder (status=previous).
+                       Stock stays deducted; order moves to Previous tab.
+
+"Wrong order"          /order/:id -> Delete -> deleteOrder (stock restored,
+                       rows removed).
+
+"Price changed"        Catalog -> product -> updateProduct. Existing order items
+                       keep their snapshot price; new orders use the new price.
+
+"Stock running out"    Saving an order checks stock first and refuses with
+                       "Only N <unit> of <title> left in stock." ProductCard and
+                       the picker show low stock (<= 5) and out of stock.
+
+"App won't start after
+ a schema change"      Read section 7. Add columns to productsTableSql/orderItemsTableSql +
+                       EXPECTED_COLUMNS, never edit an applied step, keep the
+                       reconcile pass idempotent, then verify against an
+                       existing device database.
+
+================================================================================
+END
+================================================================================
